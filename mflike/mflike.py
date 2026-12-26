@@ -134,19 +134,13 @@ class _MFLike(InstallableLikelihood):
 
         :return: the dictionary of theory :math:`D_{\ell}` and foregrounds
         """
+        # the theory is needed at all the multipoles of the bandpower windows
+        lmax = max(self.lmax_theory + 1, int(np.max(self.l_bpws)))
+        cl_dict = {k: max(c, lmax) for k, c in self.lcuts.items()}
         if self.binned_mcm:
-            cl_dict = {k: max(c, self.lmax_theory + 1) for k, c in self.lcuts.items()}
             # Boltzmann solver has to return "bb" too, even if not in self.lcuts
-            cl_dict["bb"] = max(self.lcuts["ee"], self.lmax_theory + 1)
-            return {
-                "fg_totals": self.get_fg_requirements(),
-                "Cl": cl_dict,
-            }
-        else:
-            return {
-                "fg_totals": self.get_fg_requirements(),
-                "Cl": {k: max(c, self.lmax_theory + 1) for k, c in self.lcuts.items()},
-            }
+            cl_dict["bb"] = max(self.lcuts["ee"], lmax)
+        return {"fg_totals": self.get_fg_requirements(), "Cl": cl_dict}
 
     def get_can_support_params(self) -> list[str]:
         """Nuisance parameters read for the experiments of the data, whatever their names."""

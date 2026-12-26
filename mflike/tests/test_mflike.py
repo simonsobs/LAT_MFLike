@@ -112,13 +112,13 @@ common_nuis_params = {
 }
 
 chi2s = {
-    "tt": 921.1256421299067,
-    "te-et": 1376.4480614412976,
-    "ee": 850.1794018596831,
-    "tt-ee": 1770.41227921693,
-    "tt-te-et": 2292.16611660792,
-    "te-et-ee": 2222.2210143237116,
-    "tt-te-et-ee": 3139.5029015400432,
+    "tt": 921.1193736181,
+    "te-et": 1376.4486388824,
+    "ee": 850.1799079718,
+    "tt-ee": 1770.4064799837,
+    "tt-te-et": 2292.1605687063,
+    "te-et-ee": 2222.2221593629,
+    "tt-te-et-ee": 3139.4980031738,
 }
 pre = "LAT_simu_sacc_"
 
@@ -133,7 +133,7 @@ class MFLikeTest(unittest.TestCase):
         from mflike import TTTEEE, BandpowerForeground
 
         # using camb low accuracy parameters for the test
-        camb_cosmo = cosmo_params | {"lmax": 9001, "lens_potential_accuracy": 1}
+        camb_cosmo = cosmo_params | {"lmax": 9002, "lens_potential_accuracy": 1}
         pars = camb.set_params(**camb_cosmo)
 
         nuisance_params = nuisance_params_common | TT_nuis_params | pol_nuis_params
@@ -398,8 +398,8 @@ class MFLikeTest(unittest.TestCase):
 
         # chi2 reference results for the different models and different bandshifts
         chi2s = {
-            "model1": [4611.78377704, 4926.77456610, 92890.750084767],
-            "model2": [3733.05539435, 6031.92699912, 103594.93894166],
+            "model1": [4611.7466990738, 4926.7402582227, 92890.7501973268],
+            "model2": [3733.0267304408, 6031.9013093257, 103594.9485399119],
         }
 
         for model, chi2 in chi2s.items():
@@ -454,7 +454,7 @@ class MFLikeTest(unittest.TestCase):
         model = get_model(info)
         my_mflike = model.likelihood["mflike.TTTEEE"]
         chi2 = -2 * (model.loglike(nuis_params, return_derived=False) - my_mflike.logp_const)
-        chi2s_beam = {"tt-te-et-ee": 4273.1640735815745}
+        chi2s_beam = {"tt-te-et-ee": 4273.1505324419}
         self.assertAlmostEqual(chi2, chi2s_beam["tt-te-et-ee"], 2)
 
         model.close()
@@ -497,7 +497,7 @@ class MFLikeTest(unittest.TestCase):
         model = get_model(info)
         logp_const = model.likelihood["mflike.TTTEEE"].logp_const
 
-        chi2 = [4273.1640736, 10987.12867821, 127167.6944060]
+        chi2 = [4273.1505324419, 10987.1205080471, 127167.7302306381]
 
         for i, bandshift in enumerate([0.0, 1.0, 5.0]):
             new_params = {

@@ -158,6 +158,10 @@ class BinningTest(unittest.TestCase):
         ):
             like = TTTEEE({"packages_path": packages_path} | options)
 
+            # theory must be requested at all the multipoles that are used
+            for lmax in like.get_requirements()["Cl"].values():
+                self.assertGreaterEqual(lmax, np.max(like.l_bpws))
+
             rng = np.random.default_rng(0)
             dls = {
                 (spec, exp1, exp2): rng.normal(size=len(like.l_bpws))
