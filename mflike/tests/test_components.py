@@ -96,6 +96,18 @@ class ForegroundTest(unittest.TestCase):
             self.assertEqual(trans.shape, (len(nu), len(fg.ells)))
             np.testing.assert_allclose(trapezoid(trans, nu, axis=0), 1)
 
+    def test_integrated_seds(self):
+        for beams in (False, True):
+            fg = get_foreground(beams)
+            components = list(fg.seds)
+            seds = fg._get_integrated_seds(fg.bandint_freqs_T, components, fg_params)
+            for comp in components:
+                sed, args = fg.seds[comp]
+                pars = {arg: fg_params[par] for arg, par in args.items()}
+                for i, (nu, trans) in enumerate(fg.bandint_freqs_T):
+                    expected = trapezoid(sed(nu=nu, **pars) * trans.T, nu)
+                    np.testing.assert_allclose(seds[comp][..., i], expected, rtol=1e-12)
+
     def test_replaced_beams(self):
         fg, new = get_foreground(beams=True), get_foreground(beams=True)
         fg.get_foreground_model_totals(**fg_params)
