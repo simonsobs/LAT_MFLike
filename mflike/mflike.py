@@ -49,6 +49,7 @@ import sacc
 from cobaya.conventions import data_path, packages_path_input
 from cobaya.likelihoods.base_classes import InstallableLikelihood
 from cobaya.log import LoggedError
+from scipy import sparse
 
 
 class _MFLike(InstallableLikelihood):
@@ -478,6 +479,7 @@ class _MFLike(InstallableLikelihood):
                     else:
                         ws = s.get_bandpower_windows(ind)
                     # pre-compute the actual slices of the weights that are needed
+                    # (not used here, but used by other packages, e.g. SOLikeT)
                     nonzeros = np.array(
                         [np.nonzero(ws.weight[:, i])[0][[0, -1]] for i in range(ws.weight.shape[1])]
                     )
@@ -540,6 +542,11 @@ class _MFLike(InstallableLikelihood):
                         if cbbl_extra:
                             for i, j1 in enumerate(ind_b):
                                 mat_compress_b[index_sofar + i, j1] = 1
+                    # matrix to bin the bandpowers used (only EE for binned_mcm), sparse unless
+                    # the windows are broad; astype converts from the FITS byte order
+                    weights = ws.weight[:, : cls.size].T.astype(float, order="C")
+                    is_sparse = np.count_nonzero(weights) < 0.1 * weights.size
+                    ws.binning_matrix = sparse.csr_matrix(weights) if is_sparse else weights
                     # The fields marked with # below aren't really used, but
                     # we store them just in case.
                     self.spec_meta.append(
@@ -646,12 +653,7 @@ class _MFLike(InstallableLikelihood):
                     DlsObs[p, m["t2"], m["t1"]] if m["hasYX_xsp"] else DlsObs[p, m["t1"], m["t2"]]
                 )
 
-            for i, nonzero, weights in zip(m["ids"], w.nonzeros, w.sliced_weights):
-                # this selects the correct indices (the ones corresponding to EE only)
-                # even in the binned_mcm case
-                ps_vec[i] = weights @ dls_obs[nonzero]
-
-            # assert np.allclose(ps_vec[m["ids"]], np.dot(w.weight.T, dls_obs)[:len(m["ids"])])
+            ps_vec[m["ids"]] = w.binning_matrix @ dls_obs
         return ps_vec
 
     def get_modified_theory(self, Dls: dict, fg_totals: list, **nuis_params) -> dict:

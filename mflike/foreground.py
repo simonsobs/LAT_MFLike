@@ -178,6 +178,20 @@ except ImportError:
     from numpy import trapz as trapezoid
 
 
+def _normalized_transmission(nu: np.ndarray, band: np.ndarray, beam: np.ndarray) -> np.ndarray:
+    """
+    Product of a bandpass (nfreq) and a chromatic beam (nfreq, nell), normalized so that
+    the trapezoidal integral over frequency is 1 for each multipole
+    """
+    weights = np.gradient(nu)  # weights of the trapezoidal rule
+    weights[[0, -1]] /= 2
+    # a beam with a single frequency is used for the whole band
+    beam = np.broadcast_to(beam, (len(nu), beam.shape[1]))
+    trans = band[:, np.newaxis] * beam
+    trans /= (weights * band) @ beam
+    return trans
+
+
 # Converts from cmb temperature to differential source intensity
 # (see eq. 8 of https://arxiv.org/abs/1303.5070).
 # The bandpass transmission needs to be divided by
@@ -343,19 +357,8 @@ class Foreground(Theory):
                 {"nu": self.bandint_freqs_T, "nu_0": nu_0, "beta": fg_params["beta_s"]},
                 {"ell": ell_clp, "ell_0": ell_0clp, "alpha": fg_params["alpha_s"]},
             )
-            model["tt", "tSZ"] = fg_params["a_tSZ"] * self.tsz(
-                {"nu": self.bandint_freqs_T, "nu_0": nu_0},
-                {"ell": ell, "ell_0": ell_0, "alpha": fg_params["alpha_tSZ"]},
-            )
-            model["tt", "cibc"] = fg_params["a_c"] * self.cibc(
-                {
-                    "nu": self.bandint_freqs_T,
-                    "nu_0": nu_0,
-                    "temp": fg_params["T_d"],
-                    "beta": fg_params["beta_c"],
-                },
-                {"ell": ell, "ell_0": ell_0},
-            )
+            if not {"tSZ", "cibc"}.isdisjoint(self.fg_component_list["tt"]):
+                model |= self._get_separate_tsz_cib(fg_params, ell)
             model["tt", "dust"] = fg_params["a_gtt"] * self.dust(
                 {
                     "nu": self.bandint_freqs_T,
@@ -477,6 +480,31 @@ class Foreground(Theory):
 
         return model
 
+    def _get_separate_tsz_cib(self, fg_params: dict, ell: np.ndarray) -> dict:
+        """
+        Gets the separate tSZ and clustered CIB spectra. They are not needed for the
+        total, which uses their joint ``tSZ_and_CIB`` spectrum by default.
+        """
+        ell_0 = self.fg_ell_0
+        nu_0 = self.fg_nu_0
+        return {
+            ("tt", "tSZ"): fg_params["a_tSZ"]
+            * self.tsz(
+                {"nu": self.bandint_freqs_T, "nu_0": nu_0},
+                {"ell": ell, "ell_0": ell_0, "alpha": fg_params["alpha_tSZ"]},
+            ),
+            ("tt", "cibc"): fg_params["a_c"]
+            * self.cibc(
+                {
+                    "nu": self.bandint_freqs_T,
+                    "nu_0": nu_0,
+                    "temp": fg_params["T_d"],
+                    "beta": fg_params["beta_c"],
+                },
+                {"ell": ell, "ell_0": ell_0},
+            ),
+        }
+
     def get_foreground_model(
         self, ell: np.ndarray | None = None, freqs_order: list[str] | None = None, **fg_params
     ) -> dict:
@@ -501,6 +529,8 @@ class Foreground(Theory):
         if ell is None:
             ell = self.ells
         model = self._get_foreground_model_arrays(fg_params, ell=ell)
+        if "tSZ_and_CIB" in self.fg_component_list.get("tt", []):
+            model |= self._get_separate_tsz_cib(fg_params, ell)
         experiments = self.experiments if freqs_order is None else freqs_order
         fg_dict = {}
         for c1, exp1 in enumerate(experiments):
@@ -548,9 +578,7 @@ class Foreground(Theory):
         fg_tot = []
         for s in requested_cl if requested_cl else self.requested_cls:
             if s != "eb":
-                fg_tot.append(
-                    np.sum([model[s, comp] for comp in self.fg_component_list[s]], axis=0)
-                )
+                fg_tot.append(sum(model[s, comp] for comp in self.fg_component_list[s]))
             else:
                 fg_tot.append(
                     np.zeros((len(self.experiments), len(self.experiments), len(self.ells)))
@@ -579,6 +607,7 @@ class BandpowerForeground(Foreground):
     bands: dict | None = None
     beams: dict | None = None
     beam_profile: dict | None = None
+    _bands_shifted: bool = False
 
     def initialize(self):
         super().initialize()
@@ -592,6 +621,7 @@ class BandpowerForeground(Foreground):
         self.init_bandpowers()
 
     def init_bandpowers(self):
+        self._unshifted_beams = {}
         self.use_top_hat_band = bool(self.top_hat_band)
         # Parameters for band integration
         if self.use_top_hat_band:
@@ -659,9 +689,9 @@ class BandpowerForeground(Foreground):
         :return: the foreground dictionary of arrays
         """
 
-        # compute bandpasses at each step only if bandint_shift params are not null
-        # and bandint_freqs has been computed at least once
-        if any(fg_params.get(k) for k in self._bandint_shift_params):
+        # compute bandpasses at each step only if bandint_shift params are not null,
+        # or to reset the bandpasses after a step in which they were not null
+        if any(fg_params.get(k) for k in self._bandint_shift_params) or self._bands_shifted:
             self._bandpass_construction(**fg_params)
         return super()._get_foreground_model_arrays(fg_params, ell=ell)
 
@@ -709,6 +739,7 @@ class BandpowerForeground(Foreground):
                  beam is included
         """
         data_are_monofreq = False
+        self._bands_shifted = any(params.get(k) for k in self._bandint_shift_params)
         self.bandint_freqs_T = []
         self.bandint_freqs_P = []
         request_T = any(r in self.requested_cls for r in ("tt", "te", "tb"))
@@ -750,12 +781,12 @@ class BandpowerForeground(Foreground):
                             blT, blP = self.return_beams(exp, nu_ghz, 0.0)
 
                         if request_T:
-                            bpT = _cmb2bb(nub)[..., np.newaxis] * blT
-                            self.bandint_freqs_T.append([nub, bpT / trapezoid(bpT, nub, axis=0)])
+                            trans = _normalized_transmission(nub, _cmb2bb(nub), blT)
+                            self.bandint_freqs_T.append([nub, trans])
 
                         if request_P:
-                            bpP = _cmb2bb(nub)[..., np.newaxis] * blP
-                            self.bandint_freqs_P.append([nub, bpP / trapezoid(bpP, nub, axis=0)])
+                            trans = _normalized_transmission(nub, _cmb2bb(nub), blP)
+                            self.bandint_freqs_P.append([nub, trans])
 
                 # in case we don't want to do band integration, e.g. when
                 # we have multifreq bandpass in sacc file
@@ -792,12 +823,12 @@ class BandpowerForeground(Foreground):
                             blT, blP = self.return_beams(exp, nu_ghz, 0.0)
 
                         if request_T:
-                            bpT = bp[..., np.newaxis] * _cmb2bb(nub)[..., np.newaxis] * blT
-                            self.bandint_freqs_T.append([nub, bpT / trapezoid(bpT, nub, axis=0)])
+                            trans = _normalized_transmission(nub, bp * _cmb2bb(nub), blT)
+                            self.bandint_freqs_T.append([nub, trans])
 
                         if request_P:
-                            bpP = bp[..., np.newaxis] * _cmb2bb(nub)[..., np.newaxis] * blP
-                            self.bandint_freqs_P.append([nub, bpP / trapezoid(bpP, nub, axis=0)])
+                            trans = _normalized_transmission(nub, bp * _cmb2bb(nub), blP)
+                            self.bandint_freqs_P.append([nub, trans])
 
         # fgspectra can't mix monofrequency with [nu, bp]. If one channel is mono-frequency then we
         # assume all of them and pass to fgspectra an array (not list!!) of frequencies
@@ -872,16 +903,18 @@ class BandpowerForeground(Foreground):
 
         :return: a (nfreq, nell) array: :math:`b_{\ell}(\nu)` at each input frequency.
         """
-        from scipy.interpolate import interp1d
-
         # f_ell = np.ones_like(b_ell_template)
-        fi = interp1d(ells, b_ell_template * f_ell, kind="linear", fill_value="extrapolate")
-        bnu = fi(ells[:, np.newaxis] * (freqs / freq_ref) ** (-alpha / 2))
+        beam = b_ell_template * f_ell
+        ells_nu = ells * (np.asarray(freqs)[:, np.newaxis] / freq_ref) ** (-alpha / 2)
+        bnu = np.interp(ells_nu, ells, beam)
+        # linear extrapolation beyond lmax
+        high = ells_nu > ells[-1]
+        slope = (beam[-1] - beam[-2]) / (ells[-1] - ells[-2])
+        bnu[high] = beam[-1] + slope * (ells_nu[high] - ells[-1])
         # Because we extrapolate beyond lmax, output can become negative, that is
         # unphysical so we set these to zero.
         bnu[bnu < 0] = 0
-        # transposing to have an object (nfreq, nell)
-        return bnu.T
+        return bnu
 
     def return_beams(self, exp: str, nu: np.ndarray, dnu: float) -> tuple[np.ndarray, np.ndarray]:
         r"""
@@ -949,6 +982,11 @@ class BandpowerForeground(Foreground):
         else:
             blT = self.beams[f"{exp}_s0"]["beams"]
             blP = self.beams[f"{exp}_s2"]["beams"]
+            # reuse the normalized beams, unless the beams or ells have been replaced
+            source = (blT, blP, self.ells)
+            cached_source, beams = self._unshifted_beams.get(exp, (None, None))
+            if cached_source and all(a is b for a, b in zip(source, cached_source)):
+                return beams
 
         # normalizing the pol beam by the T one for each freq
         # if already normalized, this operation has no effect
@@ -957,7 +995,11 @@ class BandpowerForeground(Foreground):
         blT /= blT[:, 0][..., np.newaxis]
 
         # selecting the ell range from the data, since bl start from ell = 0
-        return blT[:, self.ells], blP[:, self.ells]
+        # (take keeps the multipoles contiguous in memory, which is faster to use)
+        beams = np.take(blT, self.ells, axis=1), np.take(blP, self.ells, axis=1)
+        if dnu == 0:
+            self._unshifted_beams[exp] = source, beams
+        return beams
 
 
 class TTForeground(BandpowerForeground):
