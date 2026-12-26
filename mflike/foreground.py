@@ -575,8 +575,11 @@ class Foreground(Theory):
 
     def must_provide(self, **requirements):
         if (req := requirements.get("fg_totals")) is not None:
-            if set(self.requested_cls) != set(req.get("requested_cls", ["tt", "te", "ee"])):
+            requested_cls = req.get("requested_cls", ["tt", "te", "ee"])
+            if set(self.requested_cls) != set(requested_cls):
                 raise ValueError("requested_cls must be the same in Foreground and MFLike")
+            # the list of totals has to be in the order expected by the likelihood
+            self.requested_cls = list(requested_cls)
             self.ells = req.get("ells", self.ells)
             self.experiments = req.get("experiments", self.experiments)
 

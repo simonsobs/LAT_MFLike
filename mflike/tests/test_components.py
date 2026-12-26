@@ -135,6 +135,14 @@ class ForegroundTest(unittest.TestCase):
             for comp in ("tSZ", "cibc", "tSZxCIB"):
                 self.assertIn(("tt", comp, experiments[0], experiments[1]), model)
 
+    def test_requested_cls_order(self):
+        fg = get_foreground()
+        ref = dict(zip(fg.requested_cls, fg.get_foreground_model_totals(**fg_params)))
+        order = ["ee", "tt", "te"]
+        fg.must_provide(fg_totals={"requested_cls": order})
+        for s, total in zip(order, fg.get_foreground_model_totals(**fg_params)):
+            np.testing.assert_array_equal(total, ref[s])
+
     def test_beam_interpolation(self):
         ell = np.arange(301)
         beam = np.exp(-4e-6 * ell * (ell + 1))
@@ -192,3 +200,45 @@ class BinningTest(unittest.TestCase):
                     theory = np.concatenate([*theory, dls[("bb", *exps)]])
                 expected = (m["bpw"].weight.T @ theory)[: len(m["ids"])]
                 np.testing.assert_allclose(ps_vec[m["ids"]], expected, rtol=1e-10, atol=1e-12)
+
+    def test_symmetrize(self):
+        def get_like(symmetrize, pols):
+            return TTTEEE(
+                {
+                    "packages_path": packages_path,
+                    "input_file": "LAT_simu_sacc_00000.fits",
+                    "cov_Bbl_file": "data_sacc_w_covar_and_Bbl.fits",
+                    "defaults": {
+                        "polarizations": pols,
+                        "scales": {pol: [30, 3000] for pol in ["TT", "TE", "ET", "EE"]},
+                        "symmetrize": symmetrize,
+                    },
+                }
+            )
+
+        def get_theory(like):
+            rng = np.random.default_rng(0)
+            ell = np.arange(10000)
+            cl = {s: 100 * np.exp(-ell / 1000) for s in ["tt", "te", "ee"]}
+            # foregrounds that differ between TE and ET
+            totals = [rng.uniform(size=(3, 3, 1)) * np.ones(len(like.l_bpws)) for _ in cl]
+            pars = {f"{par}_{exp}": 1.01 for par in ["cal", "poleff"] for exp in like.experiments}
+            pars[f"poleff_{like.experiments[0]}"] = 0.98
+            return like._get_power_spectra(cl, totals, calG_all=1.0, **pars)
+
+        full = get_like(False, ["TT", "TE", "ET", "EE"])
+        ids = {(m["pol"], m["hasYX_xsp"], m["t1"], m["t2"]): m["ids"] for m in full.spec_meta}
+        for pols in (["TT", "TE", "ET", "EE"], ["ET", "TE", "EE"], ["TT", "TE"]):
+            like = get_like(True, pols)
+            # the averages as a linear combination of the full data
+            mat = np.zeros((len(like.data_vec), len(full.data_vec)))
+            for m in like.spec_meta:
+                self.assertFalse(m["hasYX_xsp"])
+                average = "ET" in pols and m["pol"] == "te" and m["t1"] != m["t2"]
+                self.assertEqual(m["symmetrized"], average)
+                mat[m["ids"], ids[m["pol"], False, m["t1"], m["t2"]]] = 0.5 if average else 1
+                if average:
+                    mat[m["ids"], ids[m["pol"], True, m["t1"], m["t2"]]] = 0.5
+            np.testing.assert_allclose(like.data_vec, mat @ full.data_vec)
+            np.testing.assert_allclose(like.cov, mat @ full.cov @ mat.T, atol=1e-15)
+            np.testing.assert_allclose(get_theory(like), mat @ get_theory(full))

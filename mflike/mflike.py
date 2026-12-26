@@ -249,7 +249,7 @@ class _MFLike(InstallableLikelihood):
             For each of the entries of the `spectra` section of the
             yaml file, extracts the relevant information: channel,
             polarization combinations, scale cuts and
-            whether TE/BE/BT should be symmetrized.
+            which of ET/BE/BT should be symmetrized, i.e. averaged with TE/EB/TB.
 
             :param spec: the dictionary ``data["spectra"]``
             """
@@ -267,14 +267,12 @@ class _MFLike(InstallableLikelihood):
                         if p[::-1] not in pols:
                             pols.append(p[::-1])
                             scls[p[::-1]] = scls[p]
-                symm = False
+                symm = []
             else:
-                # Symmetrization
-                for p in ["ET", "BE", "BT"]:
-                    if (p[::-1] in pols) and (p in pols):
-                        symm = spec.get("symmetrize", default_cuts["symmetrize"])
-                    else:
-                        symm = False
+                # Symmetrization, only possible for pairs with both spectra
+                symm = [p for p in ["ET", "BE", "BT"] if p in pols and p[::-1] in pols]
+                if symm and not spec.get("symmetrize", default_cuts["symmetrize"]):
+                    symm = []
 
             return exp_1, exp_2, pols, scls, symm
 
@@ -412,7 +410,8 @@ class _MFLike(InstallableLikelihood):
                                     ind_b = ind_b[: int(len(ind_b) / 4)]
                         indices_b += list(ind_b)
 
-                    if symm and pol in ["ET", "BE", "BT"]:
+                    if pol in symm:
+                        # averaged with the TE, EB or TB spectrum
                         pass
                     else:
                         len_compressed += ind.size
@@ -461,6 +460,9 @@ class _MFLike(InstallableLikelihood):
             for k in scls.keys():
                 self.lcuts[k] = max(self.lcuts[k], scls[k][1])
             for pol in pols:
+                if pol in symm:
+                    # included below in the TE, EB or TB spectrum
+                    continue
                 if not self.binned_mcm or (self.binned_mcm and pol not in ["EB", "BE", "BB"]):
                     tname_1, tname_2, dtype = get_sacc_names(pol, exp_1, exp_2)
                     # The only reason why we need indices is the symmetrization.
@@ -511,12 +513,12 @@ class _MFLike(InstallableLikelihood):
                                 ind_b = ind_b[:bin_max]
 
                     # Symmetrize if needed. If symmetrize = True, the "ET" polarization
-                    # is eliminated by the polarization list and the TE spectrum becomes
+                    # is skipped and the TE spectrum becomes
                     # (TE + ET)/2. The associated spec_meta dict will have "hasYX_xsp": False
                     # for now, in the binned_mcm case we are not symmetrizing EB/BE
-                    if (pol in ["TE", "ET", "BE", "EB", "TB", "BT"]) and symm:
-                        pol2 = pol[::-1]
-                        pols.remove(pol2)
+                    pol2 = pol[::-1]
+                    symmetrized = pol2 in symm
+                    if symmetrized:
                         tname_1, tname_2, dtype = get_sacc_names(pol2, exp_1, exp_2)
                         ind2 = s.indices(dtype, (tname_1, tname_2))
                         cls2 = s.get_ell_cl(dtype, tname_1, tname_2)[1]
@@ -549,6 +551,8 @@ class _MFLike(InstallableLikelihood):
                             "pol": ppol_dict[pol],
                             # this flag is true for pol = ET, BE, BT
                             "hasYX_xsp": pol in ["ET", "BE", "BT"],
+                            # this flag is true for the average of e.g. TE and ET
+                            "symmetrized": symmetrized,
                             "t1": exp_1,
                             "t2": exp_2,
                             "leff": ls,  #
@@ -699,7 +703,7 @@ class _MFLike(InstallableLikelihood):
                 # equal to cmbfg_dict[p, m["t1"], m["t2"]
                 # now we add cmbfg_dict[p, m["t2"], m["t1"] and we average them
                 # as we do for our data
-                if self.defaults["symmetrize"]:
+                if m["symmetrized"]:
                     dls_dict[p, m["t1"], m["t2"]] = 0.5 * (
                         cmbfg_dict[p, m["t1"], m["t2"]] + cmbfg_dict[p, m["t2"], m["t1"]]
                     )
