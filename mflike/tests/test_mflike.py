@@ -382,7 +382,7 @@ class MFLikeTest(unittest.TestCase):
     def test_camb(self):
         """
         End to end with CAMB at its default accuracy. The tolerance allows for differences
-        between CAMB versions (2.0.0 to 2.0.6 agree to 0.3).
+        between CAMB versions (2.0.0 to 2.1.0 agree to 0.3).
         """
         nuisance_params = nuisance_params_common | TT_nuis_params | pol_nuis_params
         fg_params = common_fg_params | TT_fg_params | TE_fg_params | EE_fg_params
