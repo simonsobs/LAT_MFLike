@@ -2,8 +2,10 @@ import os
 import tempfile
 import unittest
 
+import numpy as np
 from cobaya.install import install
 from cobaya.model import get_model
+from cobaya.theory import Theory
 from cobaya.tools import resolve_packages_path
 
 packages_path = resolve_packages_path() or os.path.join(tempfile.gettempdir(), "LAT_packages")
@@ -122,27 +124,51 @@ chi2s = {
 }
 pre = "LAT_simu_sacc_"
 
+# Lensed D_ell in muK^2 for ell = 0..9002, made with CAMB 2.0.0 for cosmo_params using
+# lmax=9002 and lens_potential_accuracy=1 (not accurate enough for data analysis). Stored so
+# that the reference chi2 do not depend on the CAMB version.
+cls_file = os.path.join(os.path.dirname(__file__), "test_cls.npz")
+
+
+def load_cls():
+    with np.load(cls_file) as data:
+        return dict(data)
+
+
+class StoredCls(Theory):
+    """Theory that returns the stored C_ell instead of calculating them."""
+
+    params = dict.fromkeys(cosmo_params)
+
+    def calculate(self, state, want_derived=True, **params_values_dict):
+        assert params_values_dict == cosmo_params, "no stored C_ell for these parameters"
+
+    def must_provide(self, **requirements):
+        self.lmax = max(requirements["Cl"].values())
+
+    def get_can_provide(self):
+        return ["Cl"]
+
+    def get_Cl(self, ell_factor=False, units="FIRASmuK2"):
+        assert ell_factor and units == "FIRASmuK2"
+        # only up to the multipole requested, so that asking for too few shows up
+        cls = {k: v[: self.lmax + 1] for k, v in load_cls().items()}
+        assert len(cls["tt"]) == self.lmax + 1, "not enough stored C_ell"
+        return cls | {"ell": np.arange(self.lmax + 1)}
+
 
 class MFLikeTest(unittest.TestCase):
     def setUp(self):
         install({"likelihood": {"mflike.TTTEEE": None}}, path=packages_path)
 
     def test_mflike(self):
-        import camb
-
         from mflike import TTTEEE, BandpowerForeground
-
-        # using camb low accuracy parameters for the test
-        camb_cosmo = cosmo_params | {"lmax": 9002, "lens_potential_accuracy": 1}
-        pars = camb.set_params(**camb_cosmo)
 
         nuisance_params = nuisance_params_common | TT_nuis_params | pol_nuis_params
         fg_params = common_fg_params | TT_fg_params | TE_fg_params | EE_fg_params
         nuis_params = nuisance_params | fg_params
 
-        results = camb.get_results(pars)
-        powers = results.get_cmb_power_spectra(pars, CMB_unit="muK")
-        cl_dict = {k: powers["total"][:, v] for k, v in {"tt": 0, "ee": 1, "te": 3}.items()}
+        cl_dict = load_cls()
         for select, chi2 in chi2s.items():
             my_mflike = TTTEEE(
                 {
@@ -182,7 +208,7 @@ class MFLikeTest(unittest.TestCase):
                 },
             },
             "theory": {
-                "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                "cls": StoredCls,
                 "mflike.BandpowerForeground": {"requested_cls": ["tt"], "params": fg_params},
             },
             "params": cosmo_params | nuis_params,
@@ -208,7 +234,7 @@ class MFLikeTest(unittest.TestCase):
                 },
             },
             "theory": {
-                "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                "cls": StoredCls,
                 "mflike.BandpowerForeground": {"requested_cls": ["te"], "params": fg_params},
             },
             "params": cosmo_params | nuis_params,
@@ -234,7 +260,7 @@ class MFLikeTest(unittest.TestCase):
                 },
             },
             "theory": {
-                "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                "cls": StoredCls,
                 "mflike.BandpowerForeground": {"requested_cls": ["ee"], "params": fg_params},
             },
             "params": cosmo_params | nuis_params,
@@ -263,7 +289,7 @@ class MFLikeTest(unittest.TestCase):
                 },
             },
             "theory": {
-                "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                "cls": StoredCls,
                 "mflike.BandpowerForeground": {"requested_cls": ["tt", "ee"], "params": fg_params},
             },
             "params": cosmo_params | nuis_params,
@@ -289,7 +315,7 @@ class MFLikeTest(unittest.TestCase):
                 },
             },
             "theory": {
-                "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                "cls": StoredCls,
                 "mflike.BandpowerForeground": {"requested_cls": ["tt", "te"], "params": fg_params},
             },
             "params": cosmo_params | nuis_params,
@@ -315,7 +341,7 @@ class MFLikeTest(unittest.TestCase):
                 },
             },
             "theory": {
-                "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                "cls": StoredCls,
                 "mflike.BandpowerForeground": {"requested_cls": ["te", "ee"], "params": fg_params},
             },
             "params": cosmo_params | nuis_params,
@@ -341,7 +367,7 @@ class MFLikeTest(unittest.TestCase):
                 },
             },
             "theory": {
-                "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                "cls": StoredCls,
                 "mflike.BandpowerForeground": {"params": fg_params},
             },
             "params": cosmo_params | nuis_params,
@@ -352,6 +378,36 @@ class MFLikeTest(unittest.TestCase):
         my_mflike = model.likelihood["mflike.TTTEEE"]
         chi2 = -2 * (model.loglike(nuis_params, return_derived=False) - my_mflike.logp_const)
         self.assertAlmostEqual(chi2, chi2s["tt-te-et-ee"], 2)
+
+    def test_camb(self):
+        """
+        End to end with CAMB at its default accuracy. The tolerance allows for differences
+        between CAMB versions (2.0.0 to 2.0.6 agree to 0.3).
+        """
+        nuisance_params = nuisance_params_common | TT_nuis_params | pol_nuis_params
+        fg_params = common_fg_params | TT_fg_params | TE_fg_params | EE_fg_params
+        nuis_params = nuisance_params | fg_params
+
+        info = {
+            "likelihood": {
+                "mflike.TTTEEE": {
+                    "input_file": pre + "00000.fits",
+                    "cov_Bbl_file": "data_sacc_w_covar_and_Bbl.fits",
+                    "params": nuisance_params,
+                },
+            },
+            "theory": {
+                "camb": None,
+                "mflike.BandpowerForeground": {"params": fg_params},
+            },
+            "params": cosmo_params | nuis_params,
+            "packages_path": packages_path,
+        }
+
+        model = get_model(info)
+        my_mflike = model.likelihood["mflike.TTTEEE"]
+        chi2 = -2 * (model.loglike(nuis_params, return_derived=False) - my_mflike.logp_const)
+        self.assertAlmostEqual(chi2, 3126.0, delta=1)
 
     def test_top_hat_bandpasses(self):
         nuisance_params = nuisance_params_common | TT_nuis_params | pol_nuis_params
@@ -374,7 +430,7 @@ class MFLikeTest(unittest.TestCase):
                     }
                 },
                 "theory": {
-                    "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                    "cls": StoredCls,
                     "mflike.BandpowerForeground": {
                         "top_hat_band": {
                             "nsteps": nsteps,
@@ -438,7 +494,7 @@ class MFLikeTest(unittest.TestCase):
                 },
             },
             "theory": {
-                "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                "cls": StoredCls,
                 "mflike.BandpowerForeground": {
                     "beam_profile": {
                         "beam_from_file": packages_path + "/data/MFLike/v0.8/LAT_gauss_beams.yaml"
@@ -480,7 +536,7 @@ class MFLikeTest(unittest.TestCase):
                 },
             },
             "theory": {
-                "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                "cls": StoredCls,
                 "mflike.BandpowerForeground": {
                     "beam_profile": {
                         "beam_from_file": packages_path + "/data/MFLike/v0.8/LAT_gauss_beams.yaml",
@@ -522,7 +578,7 @@ class MFLikeTest(unittest.TestCase):
                 "params": nuisance_params, 
                 }, },
                     "theory": {
-                        "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                        "cls": StoredCls,
                         "mflike.BandpowerForeground": {"binned_mcm": True, "params": fg_params}, 
                     },
                     "params": cosmo_params | nuis_params,
@@ -547,7 +603,7 @@ class MFLikeTest(unittest.TestCase):
                 },
             },
             "theory": {
-                "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                "cls": StoredCls,
                 "mflike.BandpowerForeground": {"requested_cls": ["ee"], "binned_mcm": True},
             },
             "params": cosmo_params | nuis_params | fg_params,
@@ -571,7 +627,7 @@ class MFLikeTest(unittest.TestCase):
                 },
             },
             "theory": {
-                "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                "cls": StoredCls,
                 "mflike.BandpowerForeground": {"requested_cls": ["te"], "binned_mcm": True},
             },
             "params": cosmo_params | nuis_params | fg_params,
@@ -595,7 +651,7 @@ class MFLikeTest(unittest.TestCase):
                 },
             },
             "theory": {
-                "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                "cls": StoredCls,
                 "mflike.BandpowerForeground": {"requested_cls": ["tt"], "binned_mcm": True},
             },
             "params": cosmo_params | nuis_params | fg_params,
@@ -619,7 +675,7 @@ class MFLikeTest(unittest.TestCase):
                 },
             },
             "theory": {
-                "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                "cls": StoredCls,
                 "mflike.BandpowerForeground": {"requested_cls": ["tt", "ee"], "binned_mcm": True},
             },
             "params": cosmo_params | nuis_params | fg_params,
@@ -643,7 +699,7 @@ class MFLikeTest(unittest.TestCase):
                 },
             },
             "theory": {
-                "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                "cls": StoredCls,
                 "mflike.BandpowerForeground": {"requested_cls": ["tt", "te"], "binned_mcm": True},
             },
             "params": cosmo_params | nuis_params | fg_params,
@@ -667,7 +723,7 @@ class MFLikeTest(unittest.TestCase):
                 },
             },
             "theory": {
-                "camb": {"extra_args": {"lens_potential_accuracy": 1}},
+                "cls": StoredCls,
                 "mflike.BandpowerForeground": {"requested_cls": ["te", "ee"], "binned_mcm": True},
             },
             "params": cosmo_params | nuis_params | fg_params,

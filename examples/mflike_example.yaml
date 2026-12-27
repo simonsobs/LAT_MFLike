@@ -10,16 +10,6 @@ likelihood:
 theory:
   camb:
     stop_at_error: False
-    extra_args:
-      kmax: 10
-      k_per_logint: 130
-      nonlinear: True
-      lens_potential_accuracy: 8
-      lens_output_margin: 2050
-      AccuracyBoost: 2.0
-      lSampleBoost: 2.0
-      lAccuracyBoost: 2.0
-      DoLateRadTruncation: False
   mflike.BandpowerForeground:
 
 params:
