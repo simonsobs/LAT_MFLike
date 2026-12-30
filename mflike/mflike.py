@@ -520,8 +520,13 @@ class _MFLike(InstallableLikelihood):
                     symmetrized = pol2 in symm
                     if symmetrized:
                         tname_1, tname_2, dtype = get_sacc_names(pol2, exp_1, exp_2)
-                        ind2 = s.indices(dtype, (tname_1, tname_2))
-                        cls2 = s.get_ell_cl(dtype, tname_1, tname_2)[1]
+                        ls2, cls2, ind2 = s.get_ell_cl(dtype, tname_1, tname_2, return_ind=True)
+                        if len(ls) != len(ls2) or not np.allclose(ls, ls2):
+                            raise LoggedError(
+                                self.log,
+                                f"Cannot symmetrize {pol} and {pol2} for {exp_1}x{exp_2}: "
+                                "the scale cuts select different bins",
+                            )
                         cls = 0.5 * (cls + cls2)
 
                         for i, (j1, j2) in enumerate(zip(ind, ind2)):

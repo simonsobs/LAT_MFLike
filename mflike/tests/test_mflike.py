@@ -477,13 +477,10 @@ class MFLikeTest(unittest.TestCase):
         # generating the data products needed
         test_path = os.path.dirname(__file__)
         import subprocess
+        import sys
 
-        subprocess.run(
-            "python "
-            + os.path.join(test_path, "../../scripts/generate_beams_w_bandpass_shifts.py"),
-            shell=True,
-            check=True,
-        )
+        script = os.path.join(test_path, "../../scripts/generate_beams_w_bandpass_shifts.py")
+        subprocess.run([sys.executable, script], check=True)
 
         info = {
             "likelihood": {

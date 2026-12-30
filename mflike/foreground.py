@@ -574,6 +574,8 @@ class Foreground(Theory):
         return self.current_state["fg_totals"]
 
     def must_provide(self, **requirements):
+        # this clears the cached states, which may be for other requested_cls or ells
+        super().must_provide(**requirements)
         if (req := requirements.get("fg_totals")) is not None:
             requested_cls = req.get("requested_cls", ["tt", "te", "ee"])
             if set(self.requested_cls) != set(requested_cls):
@@ -972,15 +974,12 @@ class BandpowerForeground(Foreground):
             if cached_source and all(a is b for a, b in zip(source, cached_source)):
                 return beams
 
-        # normalizing the pol beam by the T one for each freq
-        # if already normalized, this operation has no effect
-        blP /= blT[:, 0][..., np.newaxis]
-        # normalizing the beam profile such that it has a max at 1 at ell = 0
-        blT /= blT[:, 0][..., np.newaxis]
-
+        # normalizing both beams by the T one at ell = 0 for each freq, so that the T beam
+        # has a max at 1 at ell = 0. The input beams are not modified.
+        norm = blT[:, :1]
         # selecting the ell range from the data, since bl start from ell = 0
         # (take keeps the multipoles contiguous in memory, which is faster to use)
-        beams = np.take(blT, self.ells, axis=1), np.take(blP, self.ells, axis=1)
+        beams = np.take(blT, self.ells, axis=1) / norm, np.take(blP, self.ells, axis=1) / norm
         if dnu == 0:
             self._unshifted_beams[exp] = source, beams
         return beams

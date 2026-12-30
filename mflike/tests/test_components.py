@@ -6,6 +6,7 @@ import unittest
 
 import numpy as np
 from cobaya.install import install
+from cobaya.log import LoggedError
 from cobaya.tools import resolve_packages_path
 
 from mflike import TTTEEE, BandpowerForeground
@@ -123,6 +124,20 @@ class ForegroundTest(unittest.TestCase):
         ):
             np.testing.assert_array_equal(total, expected)
 
+    def test_input_beams_not_modified(self):
+        fg = get_foreground()
+        fg.beams = get_beams(fg.bands)
+        for beam in fg.beams.values():
+            beam["beams"] *= 2
+            beam["beams"].flags.writeable = False
+        fg.beam_profile = {"beam_from_file": None}
+        fg.init_bandpowers()
+        for total, expected in zip(
+            fg.get_foreground_model_totals(**fg_params),
+            get_foreground(beams=True).get_foreground_model_totals(**fg_params),
+        ):
+            np.testing.assert_allclose(total, expected)
+
     def test_totals(self):
         for beams in (False, True):
             fg = get_foreground(beams)
@@ -137,10 +152,13 @@ class ForegroundTest(unittest.TestCase):
 
     def test_requested_cls_order(self):
         fg = get_foreground()
-        ref = dict(zip(fg.requested_cls, fg.get_foreground_model_totals(**fg_params)))
+        fg.check_cache_and_compute(fg_params)
+        ref = dict(zip(fg.requested_cls, fg.get_fg_totals()))
         order = ["ee", "tt", "te"]
         fg.must_provide(fg_totals={"requested_cls": order})
-        for s, total in zip(order, fg.get_foreground_model_totals(**fg_params)):
+        # also when there is a cached state in the previous order
+        fg.check_cache_and_compute(fg_params)
+        for s, total in zip(order, fg.get_fg_totals()):
             np.testing.assert_array_equal(total, ref[s])
 
     def test_beam_interpolation(self):
@@ -202,7 +220,8 @@ class BinningTest(unittest.TestCase):
                 np.testing.assert_allclose(ps_vec[m["ids"]], expected, rtol=1e-10, atol=1e-12)
 
     def test_symmetrize(self):
-        def get_like(symmetrize, pols):
+        def get_like(symmetrize, pols, et_cut=(30, 3000)):
+            scales = {pol: [30, 3000] for pol in ["TT", "TE", "EE"]}
             return TTTEEE(
                 {
                     "packages_path": packages_path,
@@ -210,7 +229,7 @@ class BinningTest(unittest.TestCase):
                     "cov_Bbl_file": "data_sacc_w_covar_and_Bbl.fits",
                     "defaults": {
                         "polarizations": pols,
-                        "scales": {pol: [30, 3000] for pol in ["TT", "TE", "ET", "EE"]},
+                        "scales": scales | {"ET": list(et_cut)},
                         "symmetrize": symmetrize,
                     },
                 }
@@ -225,6 +244,11 @@ class BinningTest(unittest.TestCase):
             pars = {f"{par}_{exp}": 1.01 for par in ["cal", "poleff"] for exp in like.experiments}
             pars[f"poleff_{like.experiments[0]}"] = 0.98
             return like._get_power_spectra(cl, totals, calG_all=1.0, **pars)
+
+        # different multipoles, with the same and with a different number of bins
+        for et_cut in ((90, 3060), (30, 2000)):
+            with self.assertRaises(LoggedError):
+                get_like(True, ["TE", "ET"], et_cut)
 
         full = get_like(False, ["TT", "TE", "ET", "EE"])
         ids = {(m["pol"], m["hasYX_xsp"], m["t1"], m["t2"]): m["ids"] for m in full.spec_meta}
