@@ -219,6 +219,11 @@ class BinningTest(unittest.TestCase):
                 expected = (m["bpw"].weight.T @ theory)[: len(m["ids"])]
                 np.testing.assert_allclose(ps_vec[m["ids"]], expected, rtol=1e-10, atol=1e-12)
 
+            # the windows of some spectra may stop at a lower multipole than the theory
+            if not like.binned_mcm:
+                longer = {key: np.append(dl, 1.0) for key, dl in dls.items()}
+                np.testing.assert_array_equal(like._get_ps_vec(longer), ps_vec)
+
     def test_symmetrize(self):
         def get_like(symmetrize, pols, et_cut=(30, 3000)):
             scales = {pol: [30, 3000] for pol in ["TT", "TE", "EE"]}

@@ -656,7 +656,8 @@ class _MFLike(InstallableLikelihood):
                     DlsObs[p, m["t2"], m["t1"]] if m["hasYX_xsp"] else DlsObs[p, m["t1"], m["t2"]]
                 )
 
-            ps_vec[m["ids"]] = w.binning_matrix @ dls_obs
+            # the windows of this spectrum may stop at a lower multipole than l_bpws
+            ps_vec[m["ids"]] = w.binning_matrix @ dls_obs[: len(w.values)]
         return ps_vec
 
     def get_modified_theory(self, Dls: dict, fg_totals: list, **nuis_params) -> dict:
