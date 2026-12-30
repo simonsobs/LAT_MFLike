@@ -172,12 +172,13 @@ for exp, spin in product(my_mflike.experiments, ["s0", "s2"]):
         "alpha": 2,
     }
 
-# saving the yaml file
+# saving the yaml file, using the much faster C version if available
+dumper = getattr(yaml, "CDumper", yaml.Dumper)
 with open(data_path + "/LAT_gauss_beams.yaml", "w") as file:
-    yaml.dump(beam_dict, file, default_flow_style=False)
+    yaml.dump(beam_dict, file, Dumper=dumper, default_flow_style=False)
     print("saving " + data_path + "/LAT_gauss_beams.yaml")
 
 
 with open(data_path + "/LAT_beam_bandshift.yaml", "w") as file:
-    yaml.dump(beam_dnu_dict, file, default_flow_style=False)
+    yaml.dump(beam_dnu_dict, file, Dumper=dumper, default_flow_style=False)
     print("saving " + data_path + "/LAT_beam_bandshift.yaml")

@@ -49,6 +49,7 @@ import sacc
 from cobaya.conventions import data_path, packages_path_input
 from cobaya.likelihoods.base_classes import InstallableLikelihood
 from cobaya.log import LoggedError
+from scipy import sparse
 
 
 class _MFLike(InstallableLikelihood):
@@ -133,19 +134,13 @@ class _MFLike(InstallableLikelihood):
 
         :return: the dictionary of theory :math:`D_{\ell}` and foregrounds
         """
+        # the theory is needed at all the multipoles of the bandpower windows
+        lmax = max(self.lmax_theory + 1, int(np.max(self.l_bpws)))
+        cl_dict = {k: max(c, lmax) for k, c in self.lcuts.items()}
         if self.binned_mcm:
-            cl_dict = {k: max(c, self.lmax_theory + 1) for k, c in self.lcuts.items()}
             # Boltzmann solver has to return "bb" too, even if not in self.lcuts
-            cl_dict["bb"] = max(self.lcuts["ee"], self.lmax_theory + 1)
-            return {
-                "fg_totals": self.get_fg_requirements(),
-                "Cl": cl_dict,
-            }
-        else:
-            return {
-                "fg_totals": self.get_fg_requirements(),
-                "Cl": {k: max(c, self.lmax_theory + 1) for k, c in self.lcuts.items()},
-            }
+            cl_dict["bb"] = max(self.lcuts["ee"], lmax)
+        return {"fg_totals": self.get_fg_requirements(), "Cl": cl_dict}
 
     def get_can_support_params(self) -> list[str]:
         """Nuisance parameters read for the experiments of the data, whatever their names."""
@@ -254,7 +249,7 @@ class _MFLike(InstallableLikelihood):
             For each of the entries of the `spectra` section of the
             yaml file, extracts the relevant information: channel,
             polarization combinations, scale cuts and
-            whether TE/BE/BT should be symmetrized.
+            which of ET/BE/BT should be symmetrized, i.e. averaged with TE/EB/TB.
 
             :param spec: the dictionary ``data["spectra"]``
             """
@@ -272,14 +267,12 @@ class _MFLike(InstallableLikelihood):
                         if p[::-1] not in pols:
                             pols.append(p[::-1])
                             scls[p[::-1]] = scls[p]
-                symm = False
+                symm = []
             else:
-                # Symmetrization
-                for p in ["ET", "BE", "BT"]:
-                    if (p[::-1] in pols) and (p in pols):
-                        symm = spec.get("symmetrize", default_cuts["symmetrize"])
-                    else:
-                        symm = False
+                # Symmetrization, only possible for pairs with both spectra
+                symm = [p for p in ["ET", "BE", "BT"] if p in pols and p[::-1] in pols]
+                if symm and not spec.get("symmetrize", default_cuts["symmetrize"]):
+                    symm = []
 
             return exp_1, exp_2, pols, scls, symm
 
@@ -417,7 +410,8 @@ class _MFLike(InstallableLikelihood):
                                     ind_b = ind_b[: int(len(ind_b) / 4)]
                         indices_b += list(ind_b)
 
-                    if symm and pol in ["ET", "BE", "BT"]:
+                    if pol in symm:
+                        # averaged with the TE, EB or TB spectrum
                         pass
                     else:
                         len_compressed += ind.size
@@ -466,6 +460,9 @@ class _MFLike(InstallableLikelihood):
             for k in scls.keys():
                 self.lcuts[k] = max(self.lcuts[k], scls[k][1])
             for pol in pols:
+                if pol in symm:
+                    # included below in the TE, EB or TB spectrum
+                    continue
                 if not self.binned_mcm or (self.binned_mcm and pol not in ["EB", "BE", "BB"]):
                     tname_1, tname_2, dtype = get_sacc_names(pol, exp_1, exp_2)
                     # The only reason why we need indices is the symmetrization.
@@ -478,6 +475,7 @@ class _MFLike(InstallableLikelihood):
                     else:
                         ws = s.get_bandpower_windows(ind)
                     # pre-compute the actual slices of the weights that are needed
+                    # (not used here, but used by other packages, e.g. SOLikeT)
                     nonzeros = np.array(
                         [np.nonzero(ws.weight[:, i])[0][[0, -1]] for i in range(ws.weight.shape[1])]
                     )
@@ -515,15 +513,20 @@ class _MFLike(InstallableLikelihood):
                                 ind_b = ind_b[:bin_max]
 
                     # Symmetrize if needed. If symmetrize = True, the "ET" polarization
-                    # is eliminated by the polarization list and the TE spectrum becomes
+                    # is skipped and the TE spectrum becomes
                     # (TE + ET)/2. The associated spec_meta dict will have "hasYX_xsp": False
                     # for now, in the binned_mcm case we are not symmetrizing EB/BE
-                    if (pol in ["TE", "ET", "BE", "EB", "TB", "BT"]) and symm:
-                        pol2 = pol[::-1]
-                        pols.remove(pol2)
+                    pol2 = pol[::-1]
+                    symmetrized = pol2 in symm
+                    if symmetrized:
                         tname_1, tname_2, dtype = get_sacc_names(pol2, exp_1, exp_2)
-                        ind2 = s.indices(dtype, (tname_1, tname_2))
-                        cls2 = s.get_ell_cl(dtype, tname_1, tname_2)[1]
+                        ls2, cls2, ind2 = s.get_ell_cl(dtype, tname_1, tname_2, return_ind=True)
+                        if len(ls) != len(ls2) or not np.allclose(ls, ls2):
+                            raise LoggedError(
+                                self.log,
+                                f"Cannot symmetrize {pol} and {pol2} for {exp_1}x{exp_2}: "
+                                "the scale cuts select different bins",
+                            )
                         cls = 0.5 * (cls + cls2)
 
                         for i, (j1, j2) in enumerate(zip(ind, ind2)):
@@ -540,6 +543,11 @@ class _MFLike(InstallableLikelihood):
                         if cbbl_extra:
                             for i, j1 in enumerate(ind_b):
                                 mat_compress_b[index_sofar + i, j1] = 1
+                    # matrix to bin the bandpowers used (only EE for binned_mcm), sparse unless
+                    # the windows are broad; astype converts from the FITS byte order
+                    weights = ws.weight[:, : cls.size].T.astype(float, order="C")
+                    is_sparse = np.count_nonzero(weights) < 0.1 * weights.size
+                    ws.binning_matrix = sparse.csr_matrix(weights) if is_sparse else weights
                     # The fields marked with # below aren't really used, but
                     # we store them just in case.
                     self.spec_meta.append(
@@ -548,6 +556,8 @@ class _MFLike(InstallableLikelihood):
                             "pol": ppol_dict[pol],
                             # this flag is true for pol = ET, BE, BT
                             "hasYX_xsp": pol in ["ET", "BE", "BT"],
+                            # this flag is true for the average of e.g. TE and ET
+                            "symmetrized": symmetrized,
                             "t1": exp_1,
                             "t2": exp_2,
                             "leff": ls,  #
@@ -646,12 +656,8 @@ class _MFLike(InstallableLikelihood):
                     DlsObs[p, m["t2"], m["t1"]] if m["hasYX_xsp"] else DlsObs[p, m["t1"], m["t2"]]
                 )
 
-            for i, nonzero, weights in zip(m["ids"], w.nonzeros, w.sliced_weights):
-                # this selects the correct indices (the ones corresponding to EE only)
-                # even in the binned_mcm case
-                ps_vec[i] = weights @ dls_obs[nonzero]
-
-            # assert np.allclose(ps_vec[m["ids"]], np.dot(w.weight.T, dls_obs)[:len(m["ids"])])
+            # the windows of this spectrum may stop at a lower multipole than l_bpws
+            ps_vec[m["ids"]] = w.binning_matrix @ dls_obs[: len(w.values)]
         return ps_vec
 
     def get_modified_theory(self, Dls: dict, fg_totals: list, **nuis_params) -> dict:
@@ -703,7 +709,7 @@ class _MFLike(InstallableLikelihood):
                 # equal to cmbfg_dict[p, m["t1"], m["t2"]
                 # now we add cmbfg_dict[p, m["t2"], m["t1"] and we average them
                 # as we do for our data
-                if self.defaults["symmetrize"]:
+                if m["symmetrized"]:
                     dls_dict[p, m["t1"], m["t2"]] = 0.5 * (
                         cmbfg_dict[p, m["t1"], m["t2"]] + cmbfg_dict[p, m["t2"], m["t1"]]
                     )

@@ -178,6 +178,25 @@ except ImportError:
     from numpy import trapz as trapezoid
 
 
+def _trapezoid_weights(nu: np.ndarray) -> np.ndarray:
+    """Weights w for which w @ f is the trapezoidal integral of f(nu)"""
+    weights = np.gradient(nu)
+    weights[[0, -1]] /= 2
+    return weights
+
+
+def _normalized_transmission(nu: np.ndarray, band: np.ndarray, beam: np.ndarray) -> np.ndarray:
+    """
+    Product of a bandpass (nfreq) and a chromatic beam (nfreq, nell), normalized so that
+    the trapezoidal integral over frequency is 1 for each multipole
+    """
+    # a beam with a single frequency is used for the whole band
+    beam = np.broadcast_to(beam, (len(nu), beam.shape[1]))
+    trans = band[:, np.newaxis] * beam
+    trans /= (_trapezoid_weights(nu) * band) @ beam
+    return trans
+
+
 # Converts from cmb temperature to differential source intensity
 # (see eq. 8 of https://arxiv.org/abs/1303.5070).
 # The bandpass transmission needs to be divided by
@@ -263,21 +282,30 @@ class Foreground(Theory):
         self.fg_nu_0 = self.normalisation["nu_0"]
         self.fg_ell_0 = self.normalisation["ell_0"]
 
+        # SED of each component, with the foreground parameters setting its arguments
+        nu_0 = self.fg_nu_0
+        self.seds = {
+            "kSZ": (fgf.ConstantSED(), {}),
+            "tSZ": (fgf.ThermalSZ(nu_0=nu_0), {}),
+            "cibp": (fgf.ModifiedBlackBody(nu_0=nu_0), {"temp": "T_d", "beta": "beta_p"}),
+            "cibc": (fgf.CIB(nu_0=nu_0), {"temp": "T_d", "beta": "beta_c"}),
+            "radio": (fgf.PowerLaw(nu_0=nu_0), {"beta": "beta_s"}),
+            "dust": (fgf.ModifiedBlackBody(nu_0=nu_0), {"temp": "T_effd", "beta": "beta_d"}),
+        }
+
+        # Cross-spectra. They take the SEDs already integrated over the bandpasses by
+        # _get_integrated_seds, as this is much faster for all the components together
+        sed = fgf.FreeSED()
         if "tt" in self.requested_cls:
             tsz_file = os.path.join(template_path, "cl_tsz_150_bat.dat")
             cibc_file = os.path.join(template_path, "cl_cib_Choi2020.dat")
             cibxtsz_file = os.path.join(template_path, "cl_sz_x_cib.dat")
 
-            # We don't seem to be using this
-            # cirrus = fgc.FactorizedCrossSpectrum(fgf.PowerLaw(), fgp.PowerLaw())
-            self.ksz = fgc.FactorizedCrossSpectrum(fgf.ConstantSED(), fgp.kSZ_bat())
-            self.cibp = fgc.FactorizedCrossSpectrum(fgf.ModifiedBlackBody(), fgp.PowerLaw())
-            self.tsz = fgc.FactorizedCrossSpectrum(
-                fgf.ThermalSZ(), fgp.PowerLawRescaledTemplate(tsz_file)
-            )
-            self.cibc = fgc.FactorizedCrossSpectrum(fgf.CIB(), fgp.PowerSpectrumFromFile(cibc_file))
+            self.ksz = fgc.FactorizedCrossSpectrum(sed, fgp.kSZ_bat())
+            self.cibp = fgc.FactorizedCrossSpectrum(sed, fgp.PowerLaw())
+            self.tsz = fgc.FactorizedCrossSpectrum(sed, fgp.PowerLawRescaledTemplate(tsz_file))
+            self.cibc = fgc.FactorizedCrossSpectrum(sed, fgp.PowerSpectrumFromFile(cibc_file))
 
-            tsz_cib_sed = fgf.Join(fgf.ThermalSZ(), fgf.CIB())
             tsz_cib_power_spectra = [
                 fgp.PowerLawRescaledTemplate(tsz_file),
                 fgp.PowerSpectrumFromFile(cibc_file),
@@ -285,21 +313,48 @@ class Foreground(Theory):
             ]
             tsz_cib_cl = fgp.PowerSpectraAndCovariance(*tsz_cib_power_spectra)
 
-            self.tSZ_and_CIB = fgc.CorrelatedFactorizedCrossSpectrum(tsz_cib_sed, tsz_cib_cl)
+            self.tSZ_and_CIB = fgc.CorrelatedFactorizedCrossSpectrum(sed, tsz_cib_cl)
 
         if "te" in self.requested_cls or "tb" in self.requested_cls:
-            self.radioTE = fgc.FactorizedCrossSpectrumTE(
-                fgf.PowerLaw(), fgf.PowerLaw(), fgp.PowerLaw()
-            )
-            self.dustTE = fgc.FactorizedCrossSpectrumTE(
-                fgf.ModifiedBlackBody(), fgf.ModifiedBlackBody(), fgp.PowerLaw()
-            )
+            self.radioTE = fgc.FactorizedCrossSpectrumTE(sed, sed, fgp.PowerLaw())
+            self.dustTE = fgc.FactorizedCrossSpectrumTE(sed, sed, fgp.PowerLaw())
 
-        self.radio = fgc.FactorizedCrossSpectrum(fgf.PowerLaw(), fgp.PowerLaw())
-        self.dust = fgc.FactorizedCrossSpectrum(fgf.ModifiedBlackBody(), fgp.PowerLaw())
+        self.radio = fgc.FactorizedCrossSpectrum(sed, fgp.PowerLaw())
+        self.dust = fgc.FactorizedCrossSpectrum(sed, fgp.PowerLaw())
 
         if self.ells is None:
             self.ells = np.arange(self.lmin, self.lmax + 1)
+
+    def _get_integrated_seds(self, bandint_freqs, components: list[str], fg_params: dict) -> dict:
+        r"""
+        Gets the SEDs of the components, integrated over the bandpasses.
+
+        :param bandint_freqs: list of [nu, transmission] of each channel, where the
+            transmission can depend on :math:`\ell`, or array of effective frequencies
+        :param components: names of the components
+        :param fg_params: parameters of the foreground components
+
+        :return: dictionary of arrays with shape (nfreq) or (nell, nfreq)
+        """
+
+        def get_seds(nu):
+            return np.array(
+                [
+                    sed(nu=nu, **{arg: fg_params[par] for arg, par in args.items()})
+                    for sed, args in (self.seds[comp] for comp in components)
+                ]
+            )
+
+        if isinstance(bandint_freqs, list):
+            # trapezoidal integrals over frequency for all the components at once
+            channels = [
+                (get_seds(nu) * _trapezoid_weights(nu)) @ transmission
+                for nu, transmission in bandint_freqs
+            ]
+            seds = np.stack(channels, axis=-1)
+        else:
+            seds = get_seds(bandint_freqs)
+        return dict(zip(components, seds))
 
     # Gets the actual power spectrum of foregrounds given the passed parameters
     def _get_foreground_model_arrays(self, fg_params: dict, ell: np.ndarray | None = None) -> dict:
@@ -319,64 +374,45 @@ class Foreground(Theory):
         if ell is None:
             ell = self.ells
         ell_0 = self.fg_ell_0
-        nu_0 = self.fg_nu_0
 
         # Normalisation of radio sources
         ell_clp = ell * (ell + 1.0)
         ell_0clp = ell_0 * (ell_0 + 1.0)
 
+        def poisson(alpha):
+            return {"ell": ell_clp, "ell_0": ell_0clp, "alpha": fg_params[alpha]}
+
+        def galactic(alpha):
+            return {"ell": ell, "ell_0": 500.0, "alpha": fg_params[alpha]}
+
+        # Only the SEDs that are needed are computed
+        sed_T, sed_P = {}, {}
+        if "tt" in self.requested_cls:
+            components = ["kSZ", "tSZ", "cibp", "cibc", "radio", "dust"]
+            sed_T = self._get_integrated_seds(self.bandint_freqs_T, components, fg_params)
+        elif not {"te", "tb"}.isdisjoint(self.requested_cls):
+            sed_T = self._get_integrated_seds(self.bandint_freqs_T, ["radio", "dust"], fg_params)
+        if not {"te", "tb", "ee", "bb"}.isdisjoint(self.requested_cls):
+            sed_P = self._get_integrated_seds(self.bandint_freqs_P, ["radio", "dust"], fg_params)
+
         model = {}
         if "tt" in self.requested_cls:
             model["tt", "kSZ"] = fg_params["a_kSZ"] * self.ksz(
-                {"nu": self.bandint_freqs_T}, {"ell": ell, "ell_0": ell_0}
+                {"sed": sed_T["kSZ"]}, {"ell": ell, "ell_0": ell_0}
             )
             model["tt", "cibp"] = fg_params["a_p"] * self.cibp(
-                {
-                    "nu": self.bandint_freqs_T,
-                    "nu_0": nu_0,
-                    "temp": fg_params["T_d"],
-                    "beta": fg_params["beta_p"],
-                },
-                {"ell": ell_clp, "ell_0": ell_0clp, "alpha": fg_params["alpha_p"]},
+                {"sed": sed_T["cibp"]}, poisson("alpha_p")
             )
             model["tt", "radio"] = fg_params["a_s"] * self.radio(
-                {"nu": self.bandint_freqs_T, "nu_0": nu_0, "beta": fg_params["beta_s"]},
-                {"ell": ell_clp, "ell_0": ell_0clp, "alpha": fg_params["alpha_s"]},
+                {"sed": sed_T["radio"]}, poisson("alpha_s")
             )
-            model["tt", "tSZ"] = fg_params["a_tSZ"] * self.tsz(
-                {"nu": self.bandint_freqs_T, "nu_0": nu_0},
-                {"ell": ell, "ell_0": ell_0, "alpha": fg_params["alpha_tSZ"]},
-            )
-            model["tt", "cibc"] = fg_params["a_c"] * self.cibc(
-                {
-                    "nu": self.bandint_freqs_T,
-                    "nu_0": nu_0,
-                    "temp": fg_params["T_d"],
-                    "beta": fg_params["beta_c"],
-                },
-                {"ell": ell, "ell_0": ell_0},
-            )
+            if not {"tSZ", "cibc"}.isdisjoint(self.fg_component_list["tt"]):
+                model |= self._get_separate_tsz_cib(fg_params, ell)
             model["tt", "dust"] = fg_params["a_gtt"] * self.dust(
-                {
-                    "nu": self.bandint_freqs_T,
-                    "nu_0": nu_0,
-                    "temp": fg_params["T_effd"],
-                    "beta": fg_params["beta_d"],
-                },
-                {"ell": ell, "ell_0": 500.0, "alpha": fg_params["alpha_dT"]},
+                {"sed": sed_T["dust"]}, galactic("alpha_dT")
             )
             model["tt", "tSZ_and_CIB"] = self.tSZ_and_CIB(
-                {
-                    "kwseq": (
-                        {"nu": self.bandint_freqs_T, "nu_0": nu_0},
-                        {
-                            "nu": self.bandint_freqs_T,
-                            "nu_0": nu_0,
-                            "temp": fg_params["T_d"],
-                            "beta": fg_params["beta_c"],
-                        },
-                    )
-                },
+                {"sed": np.array([sed_T["tSZ"], sed_T["cibc"]])},
                 {
                     "kwseq": (
                         {
@@ -398,84 +434,57 @@ class Foreground(Theory):
 
         if "ee" in self.requested_cls:
             model["ee", "radio"] = fg_params["a_psee"] * self.radio(
-                {"nu": self.bandint_freqs_P, "nu_0": nu_0, "beta": fg_params["beta_s"]},
-                {"ell": ell_clp, "ell_0": ell_0clp, "alpha": fg_params["alpha_s"]},
+                {"sed": sed_P["radio"]}, poisson("alpha_s")
             )
             model["ee", "dust"] = fg_params["a_gee"] * self.dust(
-                {
-                    "nu": self.bandint_freqs_P,
-                    "nu_0": nu_0,
-                    "temp": fg_params["T_effd"],
-                    "beta": fg_params["beta_d"],
-                },
-                {"ell": ell, "ell_0": 500.0, "alpha": fg_params["alpha_dE"]},
+                {"sed": sed_P["dust"]}, galactic("alpha_dE")
             )
 
         if "te" in self.requested_cls:
             model["te", "radio"] = fg_params["a_pste"] * self.radioTE(
-                {"nu": self.bandint_freqs_T, "nu_0": nu_0, "beta": fg_params["beta_s"]},
-                {"nu": self.bandint_freqs_P, "nu_0": nu_0, "beta": fg_params["beta_s"]},
-                {"ell": ell_clp, "ell_0": ell_0clp, "alpha": fg_params["alpha_s"]},
+                {"sed": sed_T["radio"]}, {"sed": sed_P["radio"]}, poisson("alpha_s")
             )
             model["te", "dust"] = fg_params["a_gte"] * self.dustTE(
-                {
-                    "nu": self.bandint_freqs_T,
-                    "nu_0": nu_0,
-                    "temp": fg_params["T_effd"],
-                    "beta": fg_params["beta_d"],
-                },
-                {
-                    "nu": self.bandint_freqs_P,
-                    "nu_0": nu_0,
-                    "temp": fg_params["T_effd"],
-                    "beta": fg_params["beta_d"],
-                },
-                {"ell": ell, "ell_0": 500.0, "alpha": fg_params["alpha_dE"]},
+                {"sed": sed_T["dust"]}, {"sed": sed_P["dust"]}, galactic("alpha_dE")
             )
 
         if "bb" in self.requested_cls:
             model["bb", "radio"] = fg_params["a_psbb"] * self.radio(
-                {"nu": self.bandint_freqs_P, "nu_0": nu_0, "beta": fg_params["beta_s"]},
-                {"ell": ell_clp, "ell_0": ell_0clp, "alpha": fg_params["alpha_s"]},
+                {"sed": sed_P["radio"]}, poisson("alpha_s")
             )
-
             model["bb", "dust"] = fg_params["a_gbb"] * self.dust(
-                {
-                    "nu": self.bandint_freqs_P,
-                    "nu_0": nu_0,
-                    "temp": fg_params["T_effd"],
-                    "beta": fg_params["beta_d"],
-                },
-                {"ell": ell, "ell_0": 500.0, "alpha": fg_params["alpha_dB"]},
+                {"sed": sed_P["dust"]}, galactic("alpha_dB")
             )
 
         if "tb" in self.requested_cls:
             model["tb", "radio"] = fg_params["a_pstb"] * self.radioTE(
-                {"nu": self.bandint_freqs_T, "nu_0": nu_0, "beta": fg_params["beta_s"]},
-                {"nu": self.bandint_freqs_P, "nu_0": nu_0, "beta": fg_params["beta_s"]},
-                {"ell": ell_clp, "ell_0": ell_0clp, "alpha": fg_params["alpha_s"]},
+                {"sed": sed_T["radio"]}, {"sed": sed_P["radio"]}, poisson("alpha_s")
             )
-
             model["tb", "dust"] = fg_params["a_gtb"] * self.dustTE(
-                {
-                    "nu": self.bandint_freqs_T,
-                    "nu_0": nu_0,
-                    "temp": fg_params["T_effd"],
-                    "beta": fg_params["beta_d"],
-                },
-                {
-                    "nu": self.bandint_freqs_P,
-                    "nu_0": nu_0,
-                    "temp": fg_params["T_effd"],
-                    "beta": fg_params["beta_d"],
-                },
-                {"ell": ell, "ell_0": 500.0, "alpha": fg_params["alpha_dB"]},
+                {"sed": sed_T["dust"]}, {"sed": sed_P["dust"]}, galactic("alpha_dB")
             )
 
         # if "eb" in self.requested_cls:
         #    ... no model for now
 
         return model
+
+    def _get_separate_tsz_cib(self, fg_params: dict, ell: np.ndarray) -> dict:
+        """
+        Gets the separate tSZ and clustered CIB spectra. They are not needed for the
+        total, which uses their joint ``tSZ_and_CIB`` spectrum by default.
+        """
+        ell_0 = self.fg_ell_0
+        seds = self._get_integrated_seds(self.bandint_freqs_T, ["tSZ", "cibc"], fg_params)
+        return {
+            ("tt", "tSZ"): fg_params["a_tSZ"]
+            * self.tsz(
+                {"sed": seds["tSZ"]},
+                {"ell": ell, "ell_0": ell_0, "alpha": fg_params["alpha_tSZ"]},
+            ),
+            ("tt", "cibc"): fg_params["a_c"]
+            * self.cibc({"sed": seds["cibc"]}, {"ell": ell, "ell_0": ell_0}),
+        }
 
     def get_foreground_model(
         self, ell: np.ndarray | None = None, freqs_order: list[str] | None = None, **fg_params
@@ -501,6 +510,8 @@ class Foreground(Theory):
         if ell is None:
             ell = self.ells
         model = self._get_foreground_model_arrays(fg_params, ell=ell)
+        if "tSZ_and_CIB" in self.fg_component_list.get("tt", []):
+            model |= self._get_separate_tsz_cib(fg_params, ell)
         experiments = self.experiments if freqs_order is None else freqs_order
         fg_dict = {}
         for c1, exp1 in enumerate(experiments):
@@ -548,9 +559,7 @@ class Foreground(Theory):
         fg_tot = []
         for s in requested_cl if requested_cl else self.requested_cls:
             if s != "eb":
-                fg_tot.append(
-                    np.sum([model[s, comp] for comp in self.fg_component_list[s]], axis=0)
-                )
+                fg_tot.append(sum(model[s, comp] for comp in self.fg_component_list[s]))
             else:
                 fg_tot.append(
                     np.zeros((len(self.experiments), len(self.experiments), len(self.ells)))
@@ -565,9 +574,14 @@ class Foreground(Theory):
         return self.current_state["fg_totals"]
 
     def must_provide(self, **requirements):
+        # this clears the cached states, which may be for other requested_cls or ells
+        super().must_provide(**requirements)
         if (req := requirements.get("fg_totals")) is not None:
-            if set(self.requested_cls) != set(req.get("requested_cls", ["tt", "te", "ee"])):
+            requested_cls = req.get("requested_cls", ["tt", "te", "ee"])
+            if set(self.requested_cls) != set(requested_cls):
                 raise ValueError("requested_cls must be the same in Foreground and MFLike")
+            # the list of totals has to be in the order expected by the likelihood
+            self.requested_cls = list(requested_cls)
             self.ells = req.get("ells", self.ells)
             self.experiments = req.get("experiments", self.experiments)
 
@@ -579,6 +593,7 @@ class BandpowerForeground(Foreground):
     bands: dict | None = None
     beams: dict | None = None
     beam_profile: dict | None = None
+    _bands_shifted: bool = False
 
     def initialize(self):
         super().initialize()
@@ -592,6 +607,7 @@ class BandpowerForeground(Foreground):
         self.init_bandpowers()
 
     def init_bandpowers(self):
+        self._unshifted_beams = {}
         self.use_top_hat_band = bool(self.top_hat_band)
         # Parameters for band integration
         if self.use_top_hat_band:
@@ -659,9 +675,9 @@ class BandpowerForeground(Foreground):
         :return: the foreground dictionary of arrays
         """
 
-        # compute bandpasses at each step only if bandint_shift params are not null
-        # and bandint_freqs has been computed at least once
-        if any(fg_params.get(k) for k in self._bandint_shift_params):
+        # compute bandpasses at each step only if bandint_shift params are not null,
+        # or to reset the bandpasses after a step in which they were not null
+        if any(fg_params.get(k) for k in self._bandint_shift_params) or self._bands_shifted:
             self._bandpass_construction(**fg_params)
         return super()._get_foreground_model_arrays(fg_params, ell=ell)
 
@@ -709,6 +725,7 @@ class BandpowerForeground(Foreground):
                  beam is included
         """
         data_are_monofreq = False
+        self._bands_shifted = any(params.get(k) for k in self._bandint_shift_params)
         self.bandint_freqs_T = []
         self.bandint_freqs_P = []
         request_T = any(r in self.requested_cls for r in ("tt", "te", "tb"))
@@ -750,12 +767,12 @@ class BandpowerForeground(Foreground):
                             blT, blP = self.return_beams(exp, nu_ghz, 0.0)
 
                         if request_T:
-                            bpT = _cmb2bb(nub)[..., np.newaxis] * blT
-                            self.bandint_freqs_T.append([nub, bpT / trapezoid(bpT, nub, axis=0)])
+                            trans = _normalized_transmission(nub, _cmb2bb(nub), blT)
+                            self.bandint_freqs_T.append([nub, trans])
 
                         if request_P:
-                            bpP = _cmb2bb(nub)[..., np.newaxis] * blP
-                            self.bandint_freqs_P.append([nub, bpP / trapezoid(bpP, nub, axis=0)])
+                            trans = _normalized_transmission(nub, _cmb2bb(nub), blP)
+                            self.bandint_freqs_P.append([nub, trans])
 
                 # in case we don't want to do band integration, e.g. when
                 # we have multifreq bandpass in sacc file
@@ -792,12 +809,12 @@ class BandpowerForeground(Foreground):
                             blT, blP = self.return_beams(exp, nu_ghz, 0.0)
 
                         if request_T:
-                            bpT = bp[..., np.newaxis] * _cmb2bb(nub)[..., np.newaxis] * blT
-                            self.bandint_freqs_T.append([nub, bpT / trapezoid(bpT, nub, axis=0)])
+                            trans = _normalized_transmission(nub, bp * _cmb2bb(nub), blT)
+                            self.bandint_freqs_T.append([nub, trans])
 
                         if request_P:
-                            bpP = bp[..., np.newaxis] * _cmb2bb(nub)[..., np.newaxis] * blP
-                            self.bandint_freqs_P.append([nub, bpP / trapezoid(bpP, nub, axis=0)])
+                            trans = _normalized_transmission(nub, bp * _cmb2bb(nub), blP)
+                            self.bandint_freqs_P.append([nub, trans])
 
         # fgspectra can't mix monofrequency with [nu, bp]. If one channel is mono-frequency then we
         # assume all of them and pass to fgspectra an array (not list!!) of frequencies
@@ -872,16 +889,18 @@ class BandpowerForeground(Foreground):
 
         :return: a (nfreq, nell) array: :math:`b_{\ell}(\nu)` at each input frequency.
         """
-        from scipy.interpolate import interp1d
-
         # f_ell = np.ones_like(b_ell_template)
-        fi = interp1d(ells, b_ell_template * f_ell, kind="linear", fill_value="extrapolate")
-        bnu = fi(ells[:, np.newaxis] * (freqs / freq_ref) ** (-alpha / 2))
+        beam = b_ell_template * f_ell
+        ells_nu = ells * (np.asarray(freqs)[:, np.newaxis] / freq_ref) ** (-alpha / 2)
+        bnu = np.interp(ells_nu, ells, beam)
+        # linear extrapolation beyond lmax
+        high = ells_nu > ells[-1]
+        slope = (beam[-1] - beam[-2]) / (ells[-1] - ells[-2])
+        bnu[high] = beam[-1] + slope * (ells_nu[high] - ells[-1])
         # Because we extrapolate beyond lmax, output can become negative, that is
         # unphysical so we set these to zero.
         bnu[bnu < 0] = 0
-        # transposing to have an object (nfreq, nell)
-        return bnu.T
+        return bnu
 
     def return_beams(self, exp: str, nu: np.ndarray, dnu: float) -> tuple[np.ndarray, np.ndarray]:
         r"""
@@ -949,15 +968,21 @@ class BandpowerForeground(Foreground):
         else:
             blT = self.beams[f"{exp}_s0"]["beams"]
             blP = self.beams[f"{exp}_s2"]["beams"]
+            # reuse the normalized beams, unless the beams or ells have been replaced
+            source = (blT, blP, self.ells)
+            cached_source, beams = self._unshifted_beams.get(exp, (None, None))
+            if cached_source and all(a is b for a, b in zip(source, cached_source)):
+                return beams
 
-        # normalizing the pol beam by the T one for each freq
-        # if already normalized, this operation has no effect
-        blP /= blT[:, 0][..., np.newaxis]
-        # normalizing the beam profile such that it has a max at 1 at ell = 0
-        blT /= blT[:, 0][..., np.newaxis]
-
+        # normalizing both beams by the T one at ell = 0 for each freq, so that the T beam
+        # has a max at 1 at ell = 0. The input beams are not modified.
+        norm = blT[:, :1]
         # selecting the ell range from the data, since bl start from ell = 0
-        return blT[:, self.ells], blP[:, self.ells]
+        # (take keeps the multipoles contiguous in memory, which is faster to use)
+        beams = np.take(blT, self.ells, axis=1) / norm, np.take(blP, self.ells, axis=1) / norm
+        if dnu == 0:
+            self._unshifted_beams[exp] = source, beams
+        return beams
 
 
 class TTForeground(BandpowerForeground):
